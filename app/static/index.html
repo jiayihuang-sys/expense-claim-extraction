@@ -315,6 +315,7 @@ async function loadLists() {
     state.lists = { categories, chargeable, countries, ...lists };
   } catch (err) {
     setStatus(LISTS_FAILED, { error: true });
+    listsLoaded(null);
     return;
   }
   fillOptions($('chargeable'), state.lists.chargeable);
@@ -370,6 +371,8 @@ function enqueue(fileList) {
   const room = Math.max(0, MAX_ROWS - state.rows.length - state.queue.length);
   const taken = files.slice(0, room);
   for (const file of taken) state.queue.push({ id: nextId++, file, state: 'waiting', detail: '' });
+  // A freed slot taken by a new file is no longer free for an undo.
+  if (state.removed && state.rows.length + state.queue.length >= MAX_ROWS) dropUndo();
   const leftOut = files.length - taken.length;
   if (leftOut) {
     setStatus('The claim template holds ' + MAX_ROWS + ' receipts; ' + claimLogic.plural(leftOut, 'file') + ' left out.', { error: true });
@@ -401,9 +404,11 @@ async function read(entry) {
   } catch (err) {
     data = null;
   }
-  if (data) {
+  // A read receipt joins the table only once the lists are in; without them it fails with the lists' message.
+  const lists = data ? await state.listsReady : null;
+  if (data && !lists) detail = LISTS_FAILED;
+  if (data && lists) {
     const sha256 = await claimLogic.sha256Hex(await entry.file.arrayBuffer());
-    await state.listsReady;
     state.queue = state.queue.filter((q) => q !== entry);
     addRow(data, entry.file, sha256);
   } else {
@@ -556,8 +561,18 @@ function removeRow(id) {
   (target ? target.ui.remove : $('fileInput')).focus();
 }
 
+function dropUndo() {
+  state.removed = null;
+  const button = $('status').querySelector('button');
+  if (button) button.remove();
+}
+
 function undoRemove() {
   if (!state.removed) return;
+  if (state.rows.length + state.queue.length >= MAX_ROWS) {
+    dropUndo();
+    return;
+  }
   const { row } = state.removed;
   const index = Math.min(state.removed.index, state.rows.length);
   state.removed = null;

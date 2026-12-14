@@ -4,7 +4,7 @@ import re
 
 from playwright.sync_api import expect
 
-from claim_page import NO_DETAIL, SAMPLE_FILES, chrome, open_page, png_payloads  # noqa: F401
+from claim_page import NO_DETAIL, SAMPLE_FILES, chrome, open_page, png_payloads, wait_until  # noqa: F401
 from test_pdf import blank_pdf
 
 ROWS = "#rows tr.receipt"
@@ -75,8 +75,29 @@ def test_more_than_54_files_leaves_the_rest_out(open_page):
     expect(p.locator("#queue li")).to_have_count(54)
     expect(p.locator("#status")).to_have_text("The claim template holds 54 receipts; 6 files left out.")
     expect(p.locator("#status")).to_have_class("error")
-    p.wait_for_timeout(300)
+    wait_until(p, lambda: len(claim.held) >= 2)
+    expect(p.locator("#queue li .pill", has_text="reading…")).to_have_count(2)
+    expect(p.locator("#queue li .pill", has_text="waiting")).to_have_count(52)
     assert len(claim.held) == 2
+
+
+def test_undo_cannot_push_the_claim_past_54_receipts(open_page):
+    claim = open_page()
+    p = claim.page
+    p.set_input_files("#fileInput", png_payloads(53))
+    expect(p.locator(ROWS)).to_have_count(53)
+    claim.hold.add("/api/extract")
+    p.set_input_files("#fileInput", png_payloads(2))
+    expect(p.locator("#status")).to_have_text("The claim template holds 54 receipts; 1 file left out.")
+    p.get_by_role("button", name="Remove No. 1, Shop").click()
+    expect(p.locator("#status").get_by_role("button", name="Undo")).to_be_visible()
+    p.set_input_files("#fileInput", png_payloads(1))
+    expect(p.locator("#queue li")).to_have_count(2)
+    undo = p.locator("#status").get_by_role("button", name="Undo")
+    if undo.count():
+        undo.click()
+    assert p.evaluate("state.rows.length + state.queue.length") <= 54
+    expect(p.locator("#status").get_by_role("button", name="Undo")).to_have_count(0)
 
 
 def test_capacity_counts_rows_already_in_the_table(open_page):
@@ -116,6 +137,20 @@ def test_failed_read_shows_the_server_detail_and_retry_reads_again(open_page):
     p.get_by_role("button", name="Retry receipt-01-cafe-myr.png").click()
     expect(p.locator("#queue li")).to_contain_text("couldn't read")
     assert claim.count("/api/extract") == 2
+
+
+def test_read_fails_with_the_list_message_when_the_lists_did_not_load(open_page):
+    claim = open_page(fail={"/api/countries": 500})
+    p = claim.page
+    lists_failed = "Couldn't load the template lists. Is the app server still running?"
+    expect(p.locator("#status")).to_have_text(lists_failed)
+    p.set_input_files("#fileInput", str(SAMPLE_FILES[0]))
+    entry = p.locator("#queue li")
+    expect(entry).to_contain_text("couldn't read")
+    expect(entry).to_have_attribute("title", lists_failed)
+    expect(p.locator("#status")).to_have_text("1 receipt couldn't be read: " + lists_failed)
+    expect(p.locator("#status")).to_have_class("error")
+    expect(p.locator("#downloadLabel")).to_have_text("1 unread: retry or remove")
 
 
 def test_reading_status_and_download_label_while_reading(open_page):

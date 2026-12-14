@@ -6,6 +6,7 @@ app/.bi_daily_cache.json.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -34,6 +35,7 @@ class ClaimPage:
     requests: list[str] = field(default_factory=list)
     held: list[object] = field(default_factory=list)
     foreign: list[str] = field(default_factory=list)
+    hold: set[str] = field(default_factory=set)  # paths left unanswered; a test may add one mid-way
 
     def count(self, path_with_query: str) -> int:
         return self.requests.count(path_with_query)
@@ -81,7 +83,7 @@ def open_page(monkeypatch, chrome):
         context = chrome.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
         page.set_default_timeout(5000)
-        claim = ClaimPage(page)
+        claim = ClaimPage(page, hold=set(hold))
 
         def handle(route):
             request = route.request
@@ -92,7 +94,7 @@ def open_page(monkeypatch, chrome):
                 return
             target = url.path + (f"?{url.query}" if url.query else "")
             claim.requests.append(target)
-            if url.path in hold:
+            if url.path in claim.hold:
                 claim.held.append(route)
                 return
             if url.path in fail:
@@ -116,6 +118,14 @@ def open_page(monkeypatch, chrome):
     for context, claim in opened:
         context.close()
         assert claim.foreign == []
+
+
+def wait_until(page, condition, timeout_s: float = 5.0) -> None:
+    """Wait for a test-side condition without sleeping: each evaluate lets Playwright dispatch route events."""
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        page.evaluate("0")
 
 
 def png_payloads(count: int) -> list[dict]:
