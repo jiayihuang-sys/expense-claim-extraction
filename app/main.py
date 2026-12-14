@@ -68,9 +68,19 @@ def receipt_image(receipt_id: str) -> FileResponse:
     raise HTTPException(status_code=404, detail="No stored image for this receipt; upload it again.")
 
 
+RATES_FIRST_YEAR = 2000
+
+
 @app.get("/api/rates")
-def rates(currency: str, year: int, month: int = Query(ge=1, le=12)) -> dict:
-    """The claim month's Bank Indonesia Sell rate for one currency, in IDR per 1 unit."""
+def rates(currency: str, year: int = Query(ge=RATES_FIRST_YEAR), month: int = Query(ge=1, le=12)) -> dict:
+    """The claim month's Bank Indonesia Sell rate for one currency, in IDR per 1 unit.
+
+    The year is bounded before any lookup, so a request cannot send the browser after
+    arbitrary months. The upper bound is next year, read through bi_rates' clock.
+    """
+    last_year = bi_rates._today().year + 1
+    if year > last_year:
+        raise HTTPException(status_code=422, detail=f"year must be between {RATES_FIRST_YEAR} and {last_year}.")
     def body(code: str, sell_rate_idr: float, days: int | None) -> dict:
         return {"currency": code, "year": year, "month": month, "sell_rate_idr": sell_rate_idr, "days": days,
                 "basis": bi_rates.RATE_RULE_TEXT[bi_rates.RATE_RULE], "rule": bi_rates.RATE_RULE}

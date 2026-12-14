@@ -53,3 +53,28 @@ def test_rates_month_out_of_range_is_422(monkeypatch):
     for month in (0, 13):
         r = client.get("/api/rates", params={"currency": "SGD", "year": 2026, "month": month})
         assert r.status_code == 422
+
+
+def test_rates_year_before_2000_is_422_without_lookup(monkeypatch):
+    monkeypatch.setattr(bi_rates, "daily_sell_rates", _refuse_lookup)
+    r = client.get("/api/rates", params={"currency": "SGD", "year": 1900, "month": 9})
+    assert r.status_code == 422
+
+
+def test_rates_year_after_next_year_is_422_without_lookup(monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr(bi_rates, "daily_sell_rates", _refuse_lookup)
+    monkeypatch.setattr(bi_rates, "_today", lambda: date(2026, 12, 14))
+    r = client.get("/api/rates", params={"currency": "SGD", "year": 2028, "month": 1})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "year must be between 2000 and 2027."
+
+
+def test_rates_accepts_next_year(monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr(bi_rates, "_today", lambda: date(2026, 12, 14))
+    monkeypatch.setattr(bi_rates, "daily_sell_rates", lambda code, year, month: {date(year, month, 1): 14100.0})
+    r = client.get("/api/rates", params={"currency": "SGD", "year": 2027, "month": 1})
+    assert r.status_code == 200 and r.json()["sell_rate_idr"] == 14100.0
