@@ -7,7 +7,10 @@ Rates are IDR per 1 unit of the currency.
 from __future__ import annotations
 
 import calendar
+import json
+from collections.abc import Callable
 from datetime import date, datetime
+from pathlib import Path
 
 SUPPORTED_CURRENCIES = {
     "AED", "AUD", "BND", "CAD", "CHF", "CNH", "CNY", "DKK", "EUR", "GBP",
@@ -40,6 +43,11 @@ _READ_CHART = """() => {
   if (!sell) return null;
   return {categories: chart.xAxis[0].categories, sell: sell.yData || sell.data.map(p => p.y)};
 }"""
+
+# Module state a test can patch: the disk cache of closed months, the memory cache and the clock.
+CACHE_PATH: Path = Path(__file__).parent / ".bi_daily_cache.json"
+_MEMORY_CACHE: dict[str, dict[date, float]] = {}
+_today: Callable[[], date] = date.today
 
 RATE_RULE = "max"
 RATE_RULE_TEXT = {
@@ -100,6 +108,59 @@ def fetch_daily_sell_rates(currency: str, year: int, month: int, headless: bool 
             f"Bank Indonesia's page returned no chart for {code} {year:04d}-{month:02d}; "
             "its page structure may have changed since this module was written.")
     return parse_chart_data(data, code)
+
+
+def _read_disk() -> dict:
+    try:
+        data = json.loads(Path(CACHE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_disk(key: str, rates: dict[date, float]) -> None:
+    data = _read_disk()
+    data[key] = {d.isoformat(): v for d, v in rates.items()}
+    try:
+        Path(CACHE_PATH).write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def daily_sell_rates(currency: str, year: int, month: int, headless: bool = False) -> dict[date, float]:
+    """Every published day of the month, oldest first, from memory, disk (closed months) or the page."""
+    code = normalize_currency(currency)
+    period = f"{year:04d}-{month:02d}"
+    today = _today()
+    closed = (year, month) < (today.year, today.month)
+    disk_key = f"{code}:{period}"
+    memory_key = f"daily:{disk_key}" if closed else f"daily:{disk_key}@{today.isoformat()}"
+
+    if memory_key in _MEMORY_CACHE:
+        return dict(_MEMORY_CACHE[memory_key])
+    rates: dict[date, float] | None = None
+    if closed:
+        stored = _read_disk().get(disk_key)
+        if isinstance(stored, dict) and stored:
+            try:
+                rates = {date.fromisoformat(d): float(v) for d, v in stored.items()}
+            except (TypeError, ValueError):
+                rates = None
+    fetched = rates is None
+    if fetched:
+        rates = fetch_daily_sell_rates(code, year, month, headless=headless)
+        if not rates:
+            raise RuntimeError(f"Bank Indonesia published no {code} rate for {period}.")
+    rates = dict(sorted(rates.items()))
+    if fetched and closed:
+        _write_disk(disk_key, rates)
+    _MEMORY_CACHE[memory_key] = rates
+    return dict(rates)
+
+
+def monthly_sell_rate(currency: str, year: int, month: int) -> float:
+    """The claim rate of the month under RATE_RULE, in IDR per 1 unit."""
+    return apply_rule(daily_sell_rates(currency, year, month))
 
 
 def apply_rule(rates: dict[date, float]) -> float:

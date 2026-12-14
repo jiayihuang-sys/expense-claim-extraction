@@ -1,3 +1,4 @@
+import json
 import re
 import sys
 import types
@@ -109,3 +110,88 @@ def test_fetch_closes_browser_when_the_page_fails(monkeypatch):
     with pytest.raises(TimeoutError):
         REAL_FETCH("SGD", 2026, 9)
     p.chromium.launch.return_value.close.assert_called_once()
+
+
+def _stub_fetch(monkeypatch, rate=14100.0):
+    calls = []
+
+    def fetch(currency, year, month, headless=False):
+        calls.append((currency, year, month))
+        return {date(year, month, 1): rate} if rate is not None else {}
+
+    monkeypatch.setattr(bi_rates, "fetch_daily_sell_rates", fetch)
+    return calls
+
+
+def _pin(monkeypatch, cache_path, today):
+    monkeypatch.setattr(bi_rates, "CACHE_PATH", cache_path)
+    monkeypatch.setattr(bi_rates, "_today", lambda: today)
+
+
+def test_monthly_rate_from_committed_cache_without_fetch():
+    assert bi_rates.monthly_sell_rate("SGD", 2026, 9) == 14143.4
+    assert bi_rates.monthly_sell_rate("RM", 2026, 9) == 4436.59
+    assert bi_rates.monthly_sell_rate("USD", 2026, 10) == 18273.92
+    myr = bi_rates.daily_sell_rates("MYR", 2026, 9)
+    assert len(myr) == 22
+    assert next(iter(myr)) == date(2026, 9, 1)
+    assert list(myr) == sorted(myr)
+    assert isinstance(myr[date(2026, 9, 7)], float) and myr[date(2026, 9, 7)] == 4385.0
+
+
+def test_closed_month_is_fetched_once_and_written_to_disk(monkeypatch, tmp_path):
+    calls = _stub_fetch(monkeypatch)
+    _pin(monkeypatch, tmp_path / "cache.json", date(2026, 12, 14))
+    for c in ("SGD", "sgd", "SGD"):
+        assert bi_rates.daily_sell_rates(c, 2026, 9) == {date(2026, 9, 1): 14100.0}
+    assert len(calls) == 1
+    assert json.loads(bi_rates.CACHE_PATH.read_text()) == {"SGD:2026-09": {"2026-09-01": 14100.0}}
+    bi_rates._MEMORY_CACHE.clear()
+    assert bi_rates.daily_sell_rates("SGD", 2026, 9) == {date(2026, 9, 1): 14100.0}
+    assert len(calls) == 1
+
+
+def test_closed_month_write_keeps_other_months_on_disk(monkeypatch, tmp_path):
+    _stub_fetch(monkeypatch)
+    _pin(monkeypatch, tmp_path / "cache.json", date(2026, 12, 14))
+    bi_rates.CACHE_PATH.write_text(json.dumps({"USD:2026-10": {"2026-10-01": 17966.38}}))
+    bi_rates.daily_sell_rates("SGD", 2026, 9)
+    text = bi_rates.CACHE_PATH.read_text()
+    assert json.loads(text) == {"SGD:2026-09": {"2026-09-01": 14100.0}, "USD:2026-10": {"2026-10-01": 17966.38}}
+    assert text == json.dumps(json.loads(text), indent=2, sort_keys=True)
+
+
+def test_running_month_is_fetched_once_per_day_and_never_on_disk(monkeypatch, tmp_path):
+    calls = _stub_fetch(monkeypatch)
+    _pin(monkeypatch, tmp_path / "cache.json", date(2026, 12, 14))
+    bi_rates.daily_sell_rates("SGD", 2026, 12)
+    bi_rates.daily_sell_rates("sgd", 2026, 12)
+    assert len(calls) == 1
+    monkeypatch.setattr(bi_rates, "_today", lambda: date(2026, 12, 15))
+    bi_rates.daily_sell_rates("SGD", 2026, 12)
+    assert len(calls) == 2
+    assert not bi_rates.CACHE_PATH.exists()
+
+
+def test_empty_fetch_raises_published_no_rate(monkeypatch, tmp_path):
+    calls = _stub_fetch(monkeypatch, rate=None)
+    _pin(monkeypatch, tmp_path / "cache.json", date(2026, 12, 14))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=re.escape("Bank Indonesia published no SGD rate for 2026-09.")):
+            bi_rates.daily_sell_rates("SGD", 2026, 9)
+    assert len(calls) == 2
+    assert not bi_rates.CACHE_PATH.exists()
+
+
+def test_unreadable_cache_counts_as_empty(monkeypatch, tmp_path):
+    calls = _stub_fetch(monkeypatch)
+    _pin(monkeypatch, tmp_path / "cache.json", date(2026, 12, 14))
+    bi_rates.CACHE_PATH.write_text("{not json")
+    assert bi_rates.daily_sell_rates("SGD", 2026, 9) == {date(2026, 9, 1): 14100.0}
+    assert len(calls) == 1
+
+
+def test_failed_cache_write_is_ignored(monkeypatch, tmp_path):
+    _stub_fetch(monkeypatch)
+    _pin(monkeypatch, tmp_path, date(2026, 12, 14))
+    assert bi_rates.daily_sell_rates("SGD", 2026, 9) == {date(2026, 9, 1): 14100.0}
