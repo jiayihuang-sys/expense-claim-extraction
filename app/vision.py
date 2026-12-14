@@ -22,13 +22,25 @@ load_dotenv(Path(__file__).parent / ".env")
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_MODEL = "gemini-3.5-flash"
 
-_PROMPT = (
-    "You read one receipt image. Reply with strict JSON only, no markdown fences, "
-    "with these keys: "
-    '{"vendor": string, "date": "YYYY-MM-DD", "amount": number, '
-    '"currency": "3-letter code", "remarks": string}. '
-    "amount is the total paid. remarks is one short phrase (under 80 characters) "
-    "that says what the expense was. Use null for a field the receipt does not show. "
+PROMPT = (
+    "You read one receipt. Reply with strict JSON only, no markdown fences, with these keys: "
+    '{"vendor": string, "date": "YYYY-MM-DD", "amount": number, "currency": "3-letter code", '
+    '"category": string, "country_of_booking": string, "remarks": string}. '
+    "amount is the total paid. "
+    f"category is exactly one value from this list, the single closest one: {lists.CATEGORIES!r}. "
+    "Never invent a new category. Always fill category, even when other fields are unreadable. "
+    "Restaurant meals and food delivery orders are always the category Meal. "
+    "For a hotel stay, date is the check-in date; when the receipt shows no stay dates, "
+    "use the payment or booking date. "
+    "country_of_booking is the receipt's country: the country of the vendor or venue the receipt "
+    "comes from (its address or where it operates), never the payer's country or the country of the "
+    f"payment currency. It is one value from this list: {lists.COUNTRIES_OF_BOOKING!r}, "
+    "or null when none fits. "
+    "Use null for any field the receipt does not show or that is unreadable, except category. "
+    "remarks is one short natural phrase under 80 characters that says what the expense was and "
+    "names the vendor, for example \"KLIA Ekspres train, KL Sentral to KLIA T1\" or "
+    "\"Lunch at O'Briens, KLIA airport\". Leave out the payment method, card details, tax, VAT, "
+    "service charges, totals, and receipt, booking or order numbers. "
     "State only what the receipt shows."
 )
 
@@ -86,7 +98,10 @@ def extract_receipt_images(images: list[tuple[str, bytes]], timeout: int = 60) -
         raise ExtractionError("GEMINI_API_KEY is empty. Put the key in app/.env and restart the app.")
     if not images:
         raise ExtractionError("No receipt image to read.")
-    content = [{"type": "text", "text": _PROMPT}] + [
+    prompt = PROMPT
+    if len(images) > 1:
+        prompt += f" The {len(images)} images are consecutive pages of this one receipt."
+    content = [{"type": "text", "text": prompt}] + [
         {"type": "image_url",
          "image_url": {"url": f"data:{media_type};base64,{base64.b64encode(data).decode()}"}}
         for media_type, data in images
@@ -103,15 +118,23 @@ def extract_receipt_images(images: list[tuple[str, bytes]], timeout: int = 60) -
             json=payload,
             timeout=timeout,
         )
+    except requests.ConnectionError as exc:
+        raise ExtractionError(
+            f"Can't reach Gemini at {cfg['base_url']}. Check the network connection and press Retry.") from exc
     except requests.RequestException as exc:
-        raise ExtractionError(f"Can't reach Gemini at {cfg['base_url']}: {type(exc).__name__}.") from exc
+        raise ExtractionError(_unreadable(str(exc), cfg["api_key"])) from exc
     if response.status_code != 200:
-        raise ExtractionError(f"Gemini answered {response.status_code}: {_error_text(response)}")
+        raise ExtractionError(_unreadable(
+            f"Gemini answered {response.status_code}: {_error_text(response)}", cfg["api_key"]))
     try:
         text = response.json()["choices"][0]["message"]["content"]
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise ExtractionError("Gemini sent an answer without content.") from exc
     return parse_extraction_response(text)
+
+
+def _unreadable(error: str, api_key: str) -> str:
+    return f"Gemini could not read the receipt: {error.replace(api_key, '***')}"
 
 
 def _error_text(response: requests.Response) -> str:

@@ -3,6 +3,7 @@ import json
 import pytest
 import requests
 
+import lists
 import vision
 
 
@@ -103,7 +104,6 @@ def test_connection_failure_hides_the_key(monkeypatch):
     with pytest.raises(vision.ExtractionError) as info:
         vision.extract_receipt_images([("image/png", b"x")])
     assert "test-key" not in str(info.value)
-    assert "ConnectionError" in str(info.value)
 
 
 def parse(**fields):
@@ -196,3 +196,74 @@ def test_parse_keeps_the_raw_response_out_of_the_dict():
 def test_parse_lets_a_non_object_answer_escape(content, error):
     with pytest.raises(error):
         vision.parse_extraction_response(content)
+
+
+def test_prompt_names_every_category_and_country():
+    assert all(c in vision.PROMPT for c in lists.CATEGORIES + lists.COUNTRIES_OF_BOOKING)
+    assert repr(lists.CATEGORIES) in vision.PROMPT
+    assert repr(lists.COUNTRIES_OF_BOOKING) in vision.PROMPT
+    for rule in ("check-in", "Meal", "null", "80 characters", "country_of_booking", "category"):
+        assert rule in vision.PROMPT
+
+
+def _capture(monkeypatch):
+    seen = {}
+
+    def fake_post(url, headers, json, timeout):
+        seen.update(json=json, timeout=timeout)
+        return answer(GOOD)
+
+    monkeypatch.setattr(vision.requests, "post", fake_post)
+    return seen
+
+
+def test_several_images_add_the_consecutive_pages_suffix(monkeypatch):
+    seen = _capture(monkeypatch)
+    vision.extract_receipt_images([("image/png", b"one"), ("image/png", b"two")])
+    parts = seen["json"]["messages"][0]["content"]
+    assert len(parts) == 3
+    assert parts[0]["text"] == vision.PROMPT + " The 2 images are consecutive pages of this one receipt."
+
+
+def test_one_image_sends_the_prompt_alone(monkeypatch):
+    seen = _capture(monkeypatch)
+    vision.extract_receipt_images([("image/png", b"one")])
+    assert seen["json"]["messages"][0]["content"][0]["text"] == vision.PROMPT
+    assert seen["json"]["response_format"] == {"type": "json_object"}
+    assert seen["timeout"] == 60
+
+
+def test_no_image_is_refused(monkeypatch):
+    _capture(monkeypatch)
+    with pytest.raises(vision.ExtractionError, match="No receipt image to read."):
+        vision.extract_receipt_images([])
+
+
+def test_connection_error_asks_to_check_the_network(monkeypatch):
+    def boom(*args, **kwargs):
+        raise requests.ConnectionError("Bearer test-key refused")
+
+    monkeypatch.setattr(vision.requests, "post", boom)
+    with pytest.raises(vision.ExtractionError) as info:
+        vision.extract_receipt_images([("image/png", b"x")])
+    assert str(info.value) == ("Can't reach Gemini at https://generativelanguage.googleapis.com/v1beta/openai. "
+                               "Check the network connection and press Retry.")
+
+
+def test_other_request_failure_hides_the_key(monkeypatch):
+    def boom(*args, **kwargs):
+        raise requests.Timeout("Bearer test-key")
+
+    monkeypatch.setattr(vision.requests, "post", boom)
+    with pytest.raises(vision.ExtractionError) as info:
+        vision.extract_receipt_images([("image/png", b"x")])
+    assert str(info.value).startswith("Gemini could not read the receipt: ")
+    assert "test-key" not in str(info.value)
+
+
+def test_error_status_is_reported_as_unreadable(monkeypatch):
+    monkeypatch.setattr(vision.requests, "post", lambda *a, **k: FakeResponse(
+        status_code=400, body=[{"error": {"message": "API key not valid."}}]))
+    with pytest.raises(vision.ExtractionError) as info:
+        vision.extract_receipt_images([("image/png", b"x")])
+    assert str(info.value) == "Gemini could not read the receipt: Gemini answered 400: API key not valid."
