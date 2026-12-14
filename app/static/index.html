@@ -8,7 +8,18 @@
   :root { --ink:#111; --muted:#5f6368; --line:#d8d8d8; --fill:#f2f2f2; --bad:#b3261e; --ok:#1e6b3a; }
   * { box-sizing: border-box; }
   body { margin:0; font:15px/1.45 Roboto, system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:#fff; }
-  header { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:14px 24px; border-bottom:1px solid var(--line); }
+  header { padding:14px 24px; border-bottom:1px solid var(--line); }
+  .bar { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  .row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:12px; margin-top:12px; }
+  .field { display:flex; flex-direction:column; gap:2px; font-size:13px; color:var(--muted); }
+  .field input, .field select, .field textarea { font:inherit; font-size:15px; color:var(--ink); }
+  fieldset { border:1px solid var(--line); border-radius:8px; margin:12px 0 0; padding:8px 12px 12px; }
+  legend { font-size:13px; font-weight:600; padding:0 4px; }
+  fieldset .row { margin-top:0; }
+  [hidden] { display:none !important; }
+  details#claimPanel { margin-bottom:16px; }
+  details#claimPanel summary { cursor:pointer; font-weight:600; }
+  #claimSummary { font-weight:400; color:var(--muted); font-size:13px; margin-left:8px; }
   h1 { font-size:18px; margin:0; font-weight:600; }
   .pill { font-size:13px; padding:4px 10px; border:1px solid var(--line); border-radius:999px; color:var(--muted); }
   .pill.ok { color:var(--ok); border-color:var(--ok); }
@@ -20,6 +31,7 @@
   .drop strong { display:block; font-size:16px; }
   .drop span { color:var(--muted); font-size:13px; }
   #status { min-height:22px; margin:12px 0; color:var(--muted); }
+  #status.error { color:var(--bad); }
   table { width:100%; border-collapse:collapse; }
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
   th { background:var(--fill); font-size:13px; font-weight:600; }
@@ -31,10 +43,46 @@
 </head>
 <body>
 <header>
-  <h1>Expense Claim</h1>
-  <span class="pill" id="health">Checking Gemini…</span>
+  <div class="bar">
+    <h1>Expense Claim</h1>
+    <span class="pill" id="health">Checking Gemini…</span>
+  </div>
+  <div class="row">
+    <div class="field"><label for="employee_name">Employee</label>
+      <input id="employee_name" type="text" placeholder="Your full name" autocomplete="name"></div>
+    <div class="field"><label for="office">Office</label>
+      <select id="office"><option>SG</option><option>MY</option><option selected>ID</option></select></div>
+    <div class="field"><label for="payout_currency">Reimburse in</label>
+      <select id="payout_currency"></select></div>
+    <button id="downloadBtn" type="button" disabled><span id="downloadLabel">Download claim</span></button>
+  </div>
+  <fieldset>
+    <legend>Same on every receipt</legend>
+    <div class="row">
+      <div class="field"><label for="client">Client</label>
+        <input id="client" type="text" list="clientList" placeholder="Client name" autocomplete="off">
+        <datalist id="clientList"></datalist></div>
+      <div class="field"><label for="project">Project</label>
+        <input id="project" type="text" list="projectList" placeholder="Project name" autocomplete="off">
+        <datalist id="projectList"></datalist></div>
+      <div class="field"><label for="project_code">Project code</label>
+        <input id="project_code" type="text" placeholder="Project code" autocomplete="off" spellcheck="false"></div>
+      <div class="field"><label for="chargeable">Chargeable?</label>
+        <select id="chargeable"><option value="">Not set</option></select></div>
+      <div class="field" id="otherWrap" hidden><label for="chargeable_other_entity">Which entity</label>
+        <input id="chargeable_other_entity" type="text" placeholder="Entity name" autocomplete="off"></div>
+    </div>
+  </fieldset>
 </header>
 <main>
+  <details id="claimPanel">
+    <summary>Sign-off <span id="claimSummary">Business Director and Director not set</span></summary>
+    <div class="row">
+      <div class="field"><label for="validated_by">Validated by</label><input id="validated_by" type="text" autocomplete="off"></div>
+      <div class="field"><label for="business_director">Business Director or Leader</label><input id="business_director" type="text" autocomplete="off"></div>
+      <div class="field"><label for="director">Director</label><input id="director" type="text" autocomplete="off"></div>
+    </div>
+  </details>
   <label class="drop" id="drop">
     <input type="file" id="files" accept="image/*" multiple>
     <strong>Drop receipt photos here, or choose files</strong>
@@ -51,6 +99,91 @@
   </table>
 </main>
 <script>
+const OFFICE_CURRENCY = Object.freeze({ ID: 'IDR', MY: 'MYR', SG: 'SGD' });
+const PAYOUT_CURRENCIES = ['SGD', 'IDR', 'MYR', 'USD', 'EUR', 'GBP', 'AUD', 'JPY', 'CNY', 'HKD', 'KRW', 'PHP', 'THB', 'VND', 'AED'];
+const LISTS_FAILED = "Couldn't load the template lists. Is the app server still running?";
+
+// The pure rules of the claim screen. The DOM code below calls them; the tests call them too.
+const claimLogic = Object.freeze({
+  officeCurrency(office, map) {
+    return (map && map[office]) || OFFICE_CURRENCY[office] || '';
+  },
+  signOffText(businessDirector, director) {
+    const leader = Boolean(String(businessDirector || '').trim());
+    const head = Boolean(String(director || '').trim());
+    if (!leader && !head) return 'Business Director and Director not set';
+    if (!leader) return 'Business Director not set';
+    if (!head) return 'Director not set';
+    return 'approvers set';
+  },
+});
+window.claimLogic = claimLogic;
+
+const $ = (id) => document.getElementById(id);
+const state = { lists: null };
+let listsLoaded;
+state.listsReady = new Promise((resolve) => { listsLoaded = resolve; });
+
+function setStatus(text, { error = false } = {}) {
+  const line = $('status');
+  line.textContent = text;
+  line.classList.toggle('error', error);
+}
+
+function fillOptions(select, values) {
+  for (const value of values) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value;
+    select.append(option);
+  }
+}
+
+function syncPayoutCurrency() {
+  $('payout_currency').value = claimLogic.officeCurrency($('office').value, state.lists && state.lists.office_currency);
+}
+
+function syncOtherEntity() {
+  const other = state.lists ? state.lists.chargeable[1] : undefined;
+  $('otherWrap').hidden = !other || $('chargeable').value !== other;
+}
+
+function syncSignOff() {
+  $('claimSummary').textContent = claimLogic.signOffText($('business_director').value, $('director').value);
+}
+
+async function getJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(url + ' answered ' + response.status);
+  return response.json();
+}
+
+async function loadLists() {
+  try {
+    const [categories, chargeable, countries, lists] = await Promise.all(
+      ['/api/categories', '/api/chargeable-options', '/api/countries', '/api/lists'].map(getJson));
+    state.lists = { categories, chargeable, countries, ...lists };
+  } catch (err) {
+    setStatus(LISTS_FAILED, { error: true });
+    return;
+  }
+  fillOptions($('chargeable'), state.lists.chargeable);
+  fillOptions($('clientList'), state.lists.clients || []);
+  fillOptions($('projectList'), state.lists.projects || []);
+  if (!$('validated_by').value) $('validated_by').value = state.lists.validated_by || '';
+  syncPayoutCurrency();
+  syncOtherEntity();
+  listsLoaded(state.lists);
+}
+
+fillOptions($('payout_currency'), PAYOUT_CURRENCIES);
+syncPayoutCurrency();
+$('office').addEventListener('change', syncPayoutCurrency);
+$('chargeable').addEventListener('change', syncOtherEntity);
+$('business_director').addEventListener('input', syncSignOff);
+$('director').addEventListener('input', syncSignOff);
+loadLists();
+
 const rows = document.getElementById('rows');
 const statusLine = document.getElementById('status');
 const drop = document.getElementById('drop');
