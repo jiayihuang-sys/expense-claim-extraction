@@ -101,6 +101,10 @@
 <script>
 const OFFICE_CURRENCY = Object.freeze({ ID: 'IDR', MY: 'MYR', SG: 'SGD' });
 const PAYOUT_CURRENCIES = ['SGD', 'IDR', 'MYR', 'USD', 'EUR', 'GBP', 'AUD', 'JPY', 'CNY', 'HKD', 'KRW', 'PHP', 'THB', 'VND', 'AED'];
+const WHOLE_CURRENCIES = ['IDR', 'JPY', 'KRW', 'VND'];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const CURRENCY_CODE = /^[A-Z]{3}$/;
+const MONTH_KEY = /^\d{4}-\d{2}$/;
 const LISTS_FAILED = "Couldn't load the template lists. Is the app server still running?";
 
 // The pure rules of the claim screen. The DOM code below calls them; the tests call them too.
@@ -115,6 +119,122 @@ const claimLogic = Object.freeze({
     if (!leader) return 'Business Director not set';
     if (!head) return 'Director not set';
     return 'approvers set';
+  },
+  // Amounts stay Numbers, as the extract response gives them; rounding happens only for display.
+  parseAmount(text) {
+    let s = String(text == null ? '' : text).replace(/\s+/g, '');
+    if (!s) return null;
+    const comma = s.lastIndexOf(',');
+    const dot = s.lastIndexOf('.');
+    if (comma >= 0 && dot >= 0) {
+      s = comma > dot ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+    } else if (/^\d+,\d{1,2}$/.test(s)) {
+      s = s.replace(',', '.');
+    } else if (comma >= 0) {
+      s = s.replace(/,/g, '');
+    }
+    if (!/^-?\d+(\.\d+)?$/.test(s)) return null;
+    return Number(s);
+  },
+  formatAmount(amount, currency) {
+    const digits = WHOLE_CURRENCIES.includes(currency) ? 0 : 2;
+    return Number(amount).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  },
+  normalizeCurrency(text) {
+    const code = String(text == null ? '' : text).trim().toUpperCase();
+    return code === 'RM' ? 'MYR' : code;
+  },
+  // The rule of convert.claim_month: the most common month, a tie goes to the later month.
+  claimMonth(dates) {
+    const counts = new Map();
+    for (const d of dates) {
+      const month = String(d || '').slice(0, 7);
+      if (MONTH_KEY.test(month)) counts.set(month, (counts.get(month) || 0) + 1);
+    }
+    let best = '';
+    for (const [month, n] of counts) {
+      if (!best || n > counts.get(best) || (n === counts.get(best) && month > best)) best = month;
+    }
+    return best;
+  },
+  monthLabel(month) {
+    return MONTH_NAMES[Number(month.slice(5, 7)) - 1] + ' ' + month.slice(0, 4);
+  },
+  monthSpan(dates) {
+    const months = [...new Set(dates.map((d) => String(d || '').slice(0, 7)).filter((m) => MONTH_KEY.test(m)))].sort();
+    if (!months.length) return '';
+    const oneYear = new Set(months.map((m) => m.slice(0, 4))).size === 1;
+    const names = months.map((m) => (oneYear ? MONTH_NAMES[Number(m.slice(5, 7)) - 1] : claimLogic.monthLabel(m)));
+    const joined = names.length === 1 ? names[0] : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+    return oneYear ? joined + ' ' + months[0].slice(0, 4) : joined;
+  },
+  plural(n, word) {
+    return n + ' ' + word + (n === 1 ? '' : 's');
+  },
+  sheetMetaText(dates) {
+    const span = claimLogic.monthSpan(dates);
+    const month = claimLogic.claimMonth(dates);
+    let text = claimLogic.plural(dates.length, 'receipt') + (span ? ' dated ' + span : '') + '.';
+    if (month) {
+      text += ' Claim month ' + claimLogic.monthLabel(month)
+        + ", from most of the receipts: the form's Month and the Bank Indonesia rates for every amount.";
+    }
+    return text;
+  },
+  sgdText(value) {
+    return Number(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  },
+  async sha256Hex(bytes) {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  },
+  hasAmount(row) {
+    return typeof row.amount === 'number' && Number.isFinite(row.amount);
+  },
+  // The currencies whose Bank Indonesia rate a row needs. IDR is 1 and an SGD row converts to itself.
+  ratesNeeded(row) {
+    const code = row.currency || '';
+    if (!CURRENCY_CODE.test(code) || !claimLogic.hasAmount(row) || code === 'SGD') return [];
+    return code === 'IDR' ? ['SGD'] : [code, 'SGD'];
+  },
+  sgdCell(row, month, rates) {
+    const code = row.currency || '';
+    if (!month || !CURRENCY_CODE.test(code) || !claimLogic.hasAmount(row)) return { state: 'incomplete', text: '–' };
+    if (code === 'SGD') return { state: 'ok', text: claimLogic.sgdText(row.amount), value: row.amount };
+    const entries = claimLogic.ratesNeeded(row).map((c) => rates.get(c + '|' + month));
+    if (entries.some((e) => e && e.status === 'error')) return { state: 'error', text: 'no rate' };
+    if (entries.some((e) => !e || e.status !== 'ok')) return { state: 'pending', text: 'rate…' };
+    const rate = (c) => (c === 'IDR' ? 1 : rates.get(c + '|' + month).rate);
+    const value = (row.amount * rate(code)) / rate('SGD');
+    return { state: 'ok', text: claimLogic.sgdText(value), value };
+  },
+  // The flag rules arrive with RCP-4 part A; until then no row is flagged.
+  rowFlags(row) {
+    return [];
+  },
+  isDone(row, cell) {
+    return Boolean(row.checked) && cell.state === 'ok' && claimLogic.rowFlags(row).length === 0;
+  },
+  downloadState(rows, queue) {
+    const failed = queue.filter((q) => q.state === 'failed').length;
+    const open = rows.filter((r) => !r.done).length;
+    if (!rows.length && !queue.length) return { disabled: true, label: 'Download claim' };
+    if (queue.some((q) => q.state === 'waiting' || q.state === 'reading')) return { disabled: true, label: 'Reading receipts…' };
+    if (failed) return { disabled: true, label: failed + ' unread: retry or remove' };
+    if (!rows.length) return { disabled: true, label: 'Download claim' };
+    if (open) return { disabled: true, label: open + ' to check' };
+    return { disabled: false, label: 'Download · ' + claimLogic.plural(rows.length, 'receipt') };
+  },
+  readDoneText(read, flagged, ready) {
+    let text = 'All ' + claimLogic.plural(read, 'receipt') + ' read.';
+    if (flagged) text += ' ' + flagged + (flagged === 1 ? ' needs' : ' need') + ' a look at the top of the table.';
+    if (ready) text += ' Check ' + (flagged ? 'the rest' : 'them') + ' against their photos, then accept ' + ready + ' unflagged.';
+    return text;
+  },
+  acceptedText(accepted, unchecked) {
+    return 'Accepted ' + claimLogic.plural(accepted, 'receipt') + '.' + (unchecked
+      ? ' ' + unchecked + (unchecked === 1 ? ' still needs' : ' still need') + ' a look at the top of the table.'
+      : ' Every receipt is checked; download when ready.');
   },
 });
 window.claimLogic = claimLogic;

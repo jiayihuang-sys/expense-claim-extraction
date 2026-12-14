@@ -39,22 +39,33 @@ class ClaimPage:
         return self.requests.count(path_with_query)
 
 
-@pytest.fixture(scope="session")
-def chrome():
-    try:
+_session: dict = {}  # one Playwright and one Chrome per test session, shared by every module that imports `chrome`
+
+
+def _launch():
+    if "browser" not in _session:
         from playwright.sync_api import sync_playwright
 
         manager = sync_playwright().start()
-    except Exception as exc:  # pragma: no cover - depends on the machine
-        pytest.skip(f"Google Chrome for Playwright is not available: {exc}")
+        try:
+            _session["browser"] = manager.chromium.launch(channel="chrome", headless=True)
+        except Exception:
+            manager.stop()
+            raise
+        _session["manager"] = manager
+    return _session["browser"]
+
+
+@pytest.fixture(scope="session")
+def chrome():
     try:
-        browser = manager.chromium.launch(channel="chrome", headless=True)
+        browser = _launch()
     except Exception as exc:  # pragma: no cover - depends on the machine
-        manager.stop()
         pytest.skip(f"Google Chrome for Playwright is not available: {exc}")
     yield browser
-    browser.close()
-    manager.stop()
+    if "browser" in _session:
+        _session.pop("browser").close()
+        _session.pop("manager").stop()
 
 
 @pytest.fixture
