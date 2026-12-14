@@ -15,6 +15,8 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
+import lists
+
 load_dotenv(Path(__file__).parent / ".env")
 
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -30,12 +32,24 @@ _PROMPT = (
     "State only what the receipt shows."
 )
 
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_REMARK_NOISE = re.compile(
+    r"\b(card|visa|master ?card|amex|debit|credit|ending|paid|payment|cash|qris|gopay|ovo|grabpay|"
+    r"virtual account|tax|vat|ppn|gst|sst|service (fee|charge)|incl|receipt|ref|reference|"
+    r"booking (no|number|code|ref)|order (id|no|number)|invoice|transaction)\b|#|\d{6,}",
+    re.IGNORECASE,
+)
+_REMARK_SPLIT = re.compile(r";|,(?!\d)")  # "Rp50,000" stays whole
+_WORD = re.compile(r"[\w']{3,}")
+_CATEGORY_LOOKUP = {c.lower(): c for c in lists.CATEGORIES}
+_COUNTRY_LOOKUP = {c.lower(): c for c in lists.COUNTRIES_OF_BOOKING}
 
 
 class ExtractionError(RuntimeError):
     """The receipt could not be read. The message is shown to the user."""
+
+
+class InvalidCategory(ExtractionError):
+    """The model returned a category outside the template's fixed list."""
 
 
 @dataclass
@@ -45,9 +59,15 @@ class ExtractedReceipt:
     amount: float | None
     currency: str | None
     remarks: str | None
+    category: str | None = None
+    description: str | None = None
+    country_of_booking: str | None = None
+    raw_response: str | None = None
 
     def as_dict(self) -> dict:
-        return asdict(self)
+        fields = asdict(self)
+        del fields["raw_response"]
+        return fields
 
 
 def settings() -> dict:
@@ -108,38 +128,67 @@ def _error_text(response: requests.Response) -> str:
 
 
 def parse_extraction_response(content: str) -> ExtractedReceipt:
-    """Pure parsing step: unit-tested without a network call."""
-    text = _FENCE.sub("", (content or "").strip()).strip()
+    """Pure parsing step: unit-tested without a network call.
+
+    A reply that is JSON but no object, or has no category key, raises TypeError or
+    KeyError on purpose: the request then ends with status 500.
+    """
+    text = (content or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
     try:
         data = json.loads(text)
     except ValueError as exc:
-        raise ExtractionError("Gemini's answer was not JSON.") from exc
-    if not isinstance(data, dict):
-        raise ExtractionError("Gemini's answer was not a JSON object.")
+        raise ExtractionError(f"Model response was not valid JSON: {content!r}") from exc
 
-    amount = data.get("amount")
-    if isinstance(amount, str):
-        try:
-            amount = float(amount.replace(",", ""))
-        except ValueError:
-            amount = None
-    elif isinstance(amount, bool) or not isinstance(amount, (int, float)):
-        amount = None
-
-    date = data.get("date")
-    if not (isinstance(date, str) and _DATE.match(date)):
-        date = None
-
-    currency = data.get("currency")
-    currency = currency.strip().upper() if isinstance(currency, str) and currency.strip() else None
-
+    category = _match_category(data["category"])
+    vendor = _text(data.get("vendor"))
+    remarks = data.get("remarks")
+    remarks = _clean_remarks(remarks) if isinstance(remarks, str) else ""
+    country = data.get("country_of_booking")
     return ExtractedReceipt(
-        vendor=_text(data.get("vendor")),
-        date=date,
-        amount=float(amount) if amount is not None else None,
-        currency=currency,
-        remarks=_text(data.get("remarks")),
+        vendor=vendor,
+        date=data.get("date"),
+        amount=data.get("amount"),
+        currency=data.get("currency"),
+        remarks=_apply_vendor_rule(vendor, remarks),
+        category=category,
+        description=lists.description_for(category),
+        country_of_booking=_COUNTRY_LOOKUP.get(country.strip().lower()) if isinstance(country, str) else None,
+        raw_response=content,
     )
+
+
+def _match_category(value) -> str:
+    category = _CATEGORY_LOOKUP.get(value.strip().lower()) if isinstance(value, str) else None
+    if category is None:
+        raise InvalidCategory(
+            f"Model returned category '{value}', which is not one of the template's fixed values: "
+            f"{lists.CATEGORIES}")
+    return category
+
+
+def _clean_remarks(text: str) -> str:
+    """Drops payment, tax and reference parts; keeps the text when every part is noise."""
+    parts = [p.strip() for p in _REMARK_SPLIT.split(text) if p.strip()]
+    kept = [p for p in parts if not _REMARK_NOISE.search(p)]
+    return ", ".join(kept) if kept else text.strip()
+
+
+def _apply_vendor_rule(vendor: str | None, remarks: str) -> str | None:
+    """Names the vendor in the remarks when they do not already."""
+    if not vendor:
+        return remarks or None
+    if not remarks:
+        return vendor
+    vendor_norm = vendor.lower().replace("\u2019", "'")
+    word = _WORD.search(vendor_norm)
+    first_word = word.group(0) if word else vendor_norm[:8]
+    if first_word in remarks.lower().replace("\u2019", "'"):
+        return remarks
+    return f"{vendor}: {remarks}"
 
 
 def _text(value) -> str | None:
