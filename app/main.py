@@ -16,6 +16,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
 import lists
+import pdf_pages
 import vision
 
 APP_DIR = Path(__file__).parent
@@ -69,15 +70,30 @@ async def extract(file: UploadFile = File(...)) -> dict:
         raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not set. Add it to app/.env.")
     receipt_id = str(uuid.uuid4())
     data = await file.read()
-    suffix = Path(file.filename or "receipt.jpg").suffix or ".jpg"
-    (UPLOADS_DIR / f"{receipt_id}{suffix}").write_bytes(data)
-    media_type = mimetypes.guess_type(f"receipt{suffix}")[0] or "image/jpeg"
+    pdf_pages_read = None
+    if pdf_pages.is_pdf(data):
+        try:
+            pages = pdf_pages.render_pages(data)
+        except pdf_pages.PdfError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        stored = pdf_pages.png_bytes(pdf_pages.stack(pages))
+        (UPLOADS_DIR / f"{receipt_id}.png").write_bytes(stored)
+        pdf_pages_read = len(pages)
+        if len(pages) == 1:
+            images = [("image/png", stored)]
+        else:
+            images = [("image/png", pdf_pages.png_bytes(page)) for page in pages]
+    else:
+        suffix = Path(file.filename or "receipt.jpg").suffix or ".jpg"
+        (UPLOADS_DIR / f"{receipt_id}{suffix}").write_bytes(data)
+        images = [(mimetypes.guess_type(f"receipt{suffix}")[0] or "image/jpeg", data)]
     try:
-        extracted = vision.extract_receipt_images([(media_type, data)])
+        extracted = vision.extract_receipt_images(images)
     except vision.ExtractionError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    return {"receipt_id": receipt_id, "image_url": f"/api/receipts/{receipt_id}/image", **extracted.as_dict()}
+    return {"receipt_id": receipt_id, "image_url": f"/api/receipts/{receipt_id}/image", **extracted.as_dict(),
+            "rendered_from_pdf": pdf_pages_read is not None, "pdf_pages_read": pdf_pages_read}
 
 
 @app.get("/api/receipts/{receipt_id}/image")
