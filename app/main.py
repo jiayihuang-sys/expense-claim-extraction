@@ -11,13 +11,14 @@ import re
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
 import lists
 import pdf_pages
 import vision
+import bi_rates
 
 APP_DIR = Path(__file__).parent
 UPLOADS_DIR = APP_DIR / "uploads"
@@ -104,3 +105,35 @@ def receipt_image(receipt_id: str) -> FileResponse:
         if matches:
             return FileResponse(matches[0])
     raise HTTPException(status_code=404, detail="No stored image for this receipt; upload it again.")
+
+
+RATES_FIRST_YEAR = 2000
+
+
+@app.get("/api/rates")
+def rates(currency: str, year: int = Query(ge=RATES_FIRST_YEAR), month: int = Query(ge=1, le=12)) -> dict:
+    """The claim month's Bank Indonesia Sell rate for one currency, in IDR per 1 unit.
+
+    The year is bounded before any lookup, so a request cannot send the browser after
+    arbitrary months. The upper bound is next year, read through bi_rates' clock.
+    """
+    last_year = bi_rates._today().year + 1
+    if year > last_year:
+        raise HTTPException(status_code=422, detail=f"year must be between {RATES_FIRST_YEAR} and {last_year}.")
+    def body(code: str, sell_rate_idr: float, days: int | None) -> dict:
+        return {"currency": code, "year": year, "month": month, "sell_rate_idr": sell_rate_idr, "days": days,
+                "basis": bi_rates.RATE_RULE_TEXT[bi_rates.RATE_RULE], "rule": bi_rates.RATE_RULE}
+
+    if currency.strip().upper() == "IDR":
+        return body("IDR", 1.0, None)
+    try:
+        code = bi_rates.normalize_currency(currency)
+        daily = bi_rates.daily_sell_rates(code, year, month)
+        rate = bi_rates.apply_rule(daily)
+    except bi_rates.UnsupportedCurrency as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not read Bank Indonesia's {currency} rate for {year:04d}-{month:02d}: {exc}") from exc
+    return body(code, rate, len(daily))
