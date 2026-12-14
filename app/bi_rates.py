@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import calendar
 import json
+import os
+import threading
 from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
@@ -46,8 +48,11 @@ _READ_CHART = """() => {
 
 # Module state a test can patch: the disk cache of closed months, the memory cache and the clock.
 CACHE_PATH: Path = Path(__file__).parent / ".bi_daily_cache.json"
+# Lower case on purpose: test harnesses clear module dicts whose names are not upper case (story assumption A2).
 _memory_cache: dict[str, dict[date, float]] = {}
 _today: Callable[[], date] = date.today
+# Serializes disk reads, fetches and disk writes: at most one browser at a time, one writer of CACHE_PATH.
+_fetch_lock = threading.Lock()
 
 RATE_RULE = "max"
 RATE_RULE_TEXT = {
@@ -121,10 +126,16 @@ def _read_disk() -> dict:
 def _write_disk(key: str, rates: dict[date, float]) -> None:
     data = _read_disk()
     data[key] = {d.isoformat(): v for d, v in rates.items()}
+    path = Path(CACHE_PATH)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        Path(CACHE_PATH).write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
     except (OSError, ValueError):
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def daily_sell_rates(currency: str, year: int, month: int, headless: bool = False) -> dict[date, float]:
@@ -138,6 +149,16 @@ def daily_sell_rates(currency: str, year: int, month: int, headless: bool = Fals
 
     if memory_key in _memory_cache:
         return dict(_memory_cache[memory_key])
+    with _fetch_lock:
+        return _load_month(code, year, month, closed, disk_key, memory_key, headless)
+
+
+def _load_month(code: str, year: int, month: int, closed: bool, disk_key: str, memory_key: str,
+                headless: bool) -> dict[date, float]:
+    """daily_sell_rates under _fetch_lock: memory again, then disk (closed months), then the page."""
+    if memory_key in _memory_cache:
+        return dict(_memory_cache[memory_key])
+    period = f"{year:04d}-{month:02d}"
     rates: dict[date, float] | None = None
     if closed:
         stored = _read_disk().get(disk_key)

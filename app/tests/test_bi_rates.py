@@ -1,6 +1,7 @@
 import json
 import re
 import sys
+import threading
 import types
 from datetime import date
 from unittest.mock import MagicMock
@@ -201,3 +202,82 @@ def test_memory_cache_is_a_lower_case_module_dict():
     # Story assumption A2: harnesses clear the memory cache by clearing module dicts not named in upper case.
     assert isinstance(bi_rates._memory_cache, dict)
     assert not "_memory_cache".isupper()
+
+
+class _SignallingLock:
+    """Wraps the module's fetch lock and signals each time a thread starts waiting for it."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.waiting = threading.Semaphore(0)
+
+    def __enter__(self):
+        self.waiting.release()
+        return self.inner.__enter__()
+
+    def __exit__(self, *exc):
+        return self.inner.__exit__(*exc)
+
+
+def _run_concurrently(monkeypatch, tmp_path, keys):
+    """Starts one lookup per key; the first blocks inside the fetch until every other lookup waits on the lock."""
+    _pin(monkeypatch, tmp_path / "cache.json", date(2026, 12, 14))
+    lock = _SignallingLock(bi_rates._fetch_lock)
+    monkeypatch.setattr(bi_rates, "_fetch_lock", lock)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def fetch(currency, year, month, headless=False):
+        calls.append(currency)
+        entered.set()
+        assert release.wait(10), "the test never released the first fetch"
+        return {date(year, month, 1): 14100.0}
+
+    monkeypatch.setattr(bi_rates, "fetch_daily_sell_rates", fetch)
+    results, errors = [], []
+
+    def lookup(code):
+        try:
+            results.append(bi_rates.daily_sell_rates(code, 2026, 9))
+        except Exception as exc:  # noqa: BLE001 - reported by the assertion below
+            errors.append(exc)
+
+    first = threading.Thread(target=lookup, args=(keys[0],))
+    first.start()
+    assert lock.waiting.acquire(timeout=10) and entered.wait(10)
+    others = [threading.Thread(target=lookup, args=(k,)) for k in keys[1:]]
+    for t in others:
+        t.start()
+        assert lock.waiting.acquire(timeout=10), "a second lookup never reached the fetch lock"
+    release.set()
+    for t in [first, *others]:
+        t.join(10)
+    assert errors == []
+    return calls, results
+
+
+def test_concurrent_lookups_of_one_month_fetch_once(monkeypatch, tmp_path):
+    calls, results = _run_concurrently(monkeypatch, tmp_path, ["SGD", "sgd"])
+    assert calls == ["SGD"]
+    assert results == [{date(2026, 9, 1): 14100.0}] * 2
+
+
+def test_concurrent_writes_of_two_months_keep_both_keys(monkeypatch, tmp_path):
+    calls, _ = _run_concurrently(monkeypatch, tmp_path, ["SGD", "USD"])
+    assert calls == ["SGD", "USD"]
+    assert json.loads(bi_rates.CACHE_PATH.read_text()) == {
+        "SGD:2026-09": {"2026-09-01": 14100.0}, "USD:2026-09": {"2026-09-01": 14100.0}}
+
+
+def test_cache_write_replaces_the_file_whole_and_leaves_no_temp_file(monkeypatch, tmp_path):
+    _stub_fetch(monkeypatch)
+    _pin(monkeypatch, tmp_path / "cache.json", date(2026, 12, 14))
+    bi_rates.CACHE_PATH.write_text('{"USD:2026-10": {"2026-10-01": 17966.38}}')
+
+    def broken_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bi_rates.os, "replace", broken_replace)
+    assert bi_rates.daily_sell_rates("SGD", 2026, 9) == {date(2026, 9, 1): 14100.0}
+    assert bi_rates.CACHE_PATH.read_text() == '{"USD:2026-10": {"2026-10-01": 17966.38}}'
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cache.json"]
