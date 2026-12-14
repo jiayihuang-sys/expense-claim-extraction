@@ -65,6 +65,8 @@ def template_lists() -> dict:
 
 @app.post("/api/extract")
 async def extract(file: UploadFile = File(...)) -> dict:
+    if not vision.settings()["api_key"]:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not set. Add it to app/.env.")
     receipt_id = str(uuid.uuid4())
     data = await file.read()
     suffix = Path(file.filename or "receipt.jpg").suffix or ".jpg"
