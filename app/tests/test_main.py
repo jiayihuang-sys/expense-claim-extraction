@@ -24,7 +24,7 @@ def test_page_loads():
     response = client.get("/")
     assert response.status_code == 200
     assert "Expense Claim" in response.text
-    assert 'id="files"' in response.text
+    assert 'id="fileInput"' in response.text
 
 
 def test_health_reports_model_and_key_state(monkeypatch):
