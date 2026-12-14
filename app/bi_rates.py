@@ -46,7 +46,7 @@ _READ_CHART = """() => {
 
 # Module state a test can patch: the disk cache of closed months, the memory cache and the clock.
 CACHE_PATH: Path = Path(__file__).parent / ".bi_daily_cache.json"
-_MEMORY_CACHE: dict[str, dict[date, float]] = {}
+_memory_cache: dict[str, dict[date, float]] = {}
 _today: Callable[[], date] = date.today
 
 RATE_RULE = "max"
@@ -136,8 +136,8 @@ def daily_sell_rates(currency: str, year: int, month: int, headless: bool = Fals
     disk_key = f"{code}:{period}"
     memory_key = f"daily:{disk_key}" if closed else f"daily:{disk_key}@{today.isoformat()}"
 
-    if memory_key in _MEMORY_CACHE:
-        return dict(_MEMORY_CACHE[memory_key])
+    if memory_key in _memory_cache:
+        return dict(_memory_cache[memory_key])
     rates: dict[date, float] | None = None
     if closed:
         stored = _read_disk().get(disk_key)
@@ -154,7 +154,7 @@ def daily_sell_rates(currency: str, year: int, month: int, headless: bool = Fals
     rates = dict(sorted(rates.items()))
     if fetched and closed:
         _write_disk(disk_key, rates)
-    _MEMORY_CACHE[memory_key] = rates
+    _memory_cache[memory_key] = rates
     return dict(rates)
 
 

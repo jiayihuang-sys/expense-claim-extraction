@@ -26,4 +26,4 @@ def _offline(monkeypatch, tmp_path):
         raise AssertionError("a test tried to fetch Bank Indonesia's page")
 
     monkeypatch.setattr(bi_rates, "fetch_daily_sell_rates", no_bank_indonesia)
-    bi_rates._MEMORY_CACHE.clear()
+    bi_rates._memory_cache.clear()

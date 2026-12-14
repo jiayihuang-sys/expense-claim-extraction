@@ -146,7 +146,7 @@ def test_closed_month_is_fetched_once_and_written_to_disk(monkeypatch, tmp_path)
         assert bi_rates.daily_sell_rates(c, 2026, 9) == {date(2026, 9, 1): 14100.0}
     assert len(calls) == 1
     assert json.loads(bi_rates.CACHE_PATH.read_text()) == {"SGD:2026-09": {"2026-09-01": 14100.0}}
-    bi_rates._MEMORY_CACHE.clear()
+    bi_rates._memory_cache.clear()
     assert bi_rates.daily_sell_rates("SGD", 2026, 9) == {date(2026, 9, 1): 14100.0}
     assert len(calls) == 1
 
@@ -195,3 +195,9 @@ def test_failed_cache_write_is_ignored(monkeypatch, tmp_path):
     _stub_fetch(monkeypatch)
     _pin(monkeypatch, tmp_path, date(2026, 12, 14))
     assert bi_rates.daily_sell_rates("SGD", 2026, 9) == {date(2026, 9, 1): 14100.0}
+
+
+def test_memory_cache_is_a_lower_case_module_dict():
+    # Story assumption A2: harnesses clear the memory cache by clearing module dicts not named in upper case.
+    assert isinstance(bi_rates._memory_cache, dict)
+    assert not "_memory_cache".isupper()
